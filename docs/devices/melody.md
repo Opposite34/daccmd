@@ -57,7 +57,16 @@ Ten bands. Seven filter types are accepted: PK, LS, HS, BP, LP, HP, AP.
 | save | `0x19 slot` after writing bands |
 
 Notes:
-- The slot query (`0x16`) can return stale data after band or preamp traffic. It reads correctly straight after a select or a save.
+- The slot query (`0x16`) can return stale data:
+  - **After a replug** (seen on firmware 1.3.0, and in Contour too): it answers `00` (jazz) while a USER slot plays. The bands it reads are the ones really playing.
+  - On older firmware, after band or preamp traffic.
+  - It's right straight after a select or a save. A reported USER slot or `off` is trusted.
+- `daccmd peq` says when the slot it read may be wrong. `daccmd peq --find-slot` settles it:
+  1. Read the playing bank.
+  2. Select USER1, USER2 and USER3 in turn, confirming each select, and compare their banks.
+  3. If one matches, stay on it: the sound ends up as it was, and the DAC reports the slot correctly from then on.
+  4. If none matches, select the reported preset again.
+  - The EQ switches audibly during the scan. Two USER slots holding the same bank resolve to the first one.
 - `daccmd peq melody` reads the active preset and the three USER names.
   - `--graph` draws the response.
   - `-o FILE` exports it as ParametricEQ.txt with the preamp offset and shelf Q undone.

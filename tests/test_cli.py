@@ -20,11 +20,21 @@ class FakeMelody:
     def __init__(self):
         self.regs = {0x01: [120], 0x02: [15], 0x03: [0], 0x04: [1], 0x05: [0], 0x06: [1], 0x07: [0, 0],
                      0x08: [0], 0x09: [2], 0x0B: [1, 3, 0], 0x0C: [0], 0x0D: [0], 0x0E: [5], 0x0F: [2],
-                     0x10: [0], 0x11: [0], 0x12: [0], 0x16: [160], 0x17: [0x00, 0x50], 0x18: [10],
-                     0x20: [1], 0x32: [0]}
-        self.bands = {i: [i, 0xFF, 0xE2, 0x03, 0xE8, 0x00, 0x64, 0] for i in range(10)}  # PK -3.0 dB, 1000 Hz, Q1
-        self.bands[0] = [0, 0x00, 0x28, 0x00, 0x64, 0x00, 0x63, 1]   # LS +4.0 dB 100 Hz, Q register 0.99 (0.70 heard)
-        self.bands[9] = [9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0]   # unused band
+                     0x10: [0], 0x11: [0], 0x12: [0], 0x18: [10], 0x20: [1], 0x32: [0]}
+        # one bank per slot: preamp register bytes + 10 band register rows
+        def bank(pre, gain_t, freq):
+            rows = {i: [i, *((gain_t & 0xFFFF).to_bytes(2, "big")), *freq.to_bytes(2, "big"), 0x00, 0x64, 0] for i in range(10)}
+            return {"pre": list((pre & 0xFFFF).to_bytes(2, "big")), "bands": rows}
+        self.banks = {u: bank(80, -30, 1000) for u in (160, 161, 162)}
+        self.banks[160]["bands"][0] = [0, 0x00, 0x28, 0x00, 0x64, 0x00, 0x63, 1]   # LS +4.0 dB 100 Hz, Q reg 0.99 (0.70 heard)
+        self.banks[160]["bands"][9] = [9, 0, 0, 0, 0, 0, 0, 0]                     # unused band
+        self.banks[161] = bank(60, 25, 2000)                                        # PK +2.5 dB 2 kHz
+        self.banks[162] = bank(70, -10, 500)
+        for st in range(7):
+            self.banks[st] = bank(80, 10 * (st + 1), 3000)                           # stock presets
+        self.banks[240] = bank(0, 0, 0)
+        self.active = 160
+        self.stale_slot = None        # set to mimic a cold plug: 0x16 answers this until the next select
         self.names = {0xA0: b"FD15", 0xA1: b"FF5", 0xA2: b""}
         self.sets: list[tuple[int, bytes]] = []
         self.saved: dict = {}
@@ -32,6 +42,10 @@ class FakeMelody:
         self.clamp_gain = None        # tenths: simulate a DAC that refuses deeper cuts
         self.out: list[bytes] = []
         self.seq = 0
+
+    @property
+    def bands(self):
+        return self.banks[self.active]["bands"]
 
     def _reply(self, hdr, cmd, data):
         body = bytes([hdr[0], hdr[1], 0, self.seq & 0xFF, cmd, len(data)]) + bytes(data)
@@ -47,6 +61,10 @@ class FakeMelody:
         if pkt[:2] == b"\xbb\x0b":
             if cmd == 0x15:
                 self._reply((0xBB, 0x0B), cmd, self.bands[data[0]])
+            elif cmd == 0x16:
+                self._reply((0xBB, 0x0B), cmd, [self.active if self.stale_slot is None else self.stale_slot])
+            elif cmd == 0x17:
+                self._reply((0xBB, 0x0B), cmd, self.banks[self.active]["pre"])
             elif cmd == 0x30:                          # LEN 9: slot + 8-byte NUL padded field
                 n = self.names.get(data[0])
                 self._reply((0xBB, 0x0B), cmd, [data[0]] + list((n or b"").ljust(8, b"\0")) if n is not None else [0] * 9)
@@ -62,7 +80,7 @@ class FakeMelody:
         elif pkt[:2] == b"\xaa\x0a" and cmd == 0x19:          # SAVE: SnowSky answers 00 EE, no echo
             assert data[0] in (160, 161, 162)
             self.sets.append((cmd, bytes(data)))
-            self.saved[data[0]] = (list(self.regs[0x17]), {k: list(v) for k, v in self.bands.items()})
+            self.saved[data[0]] = (list(self.banks[self.active]["pre"]), {k: list(v) for k, v in self.bands.items()})
             self.out.append(b"\x00\xee" + bytes(61))
         elif pkt[:2] == b"\xaa\x0a" and cmd == 0x15:
             self.sets.append((cmd, bytes(data)))
@@ -74,6 +92,14 @@ class FakeMelody:
                 if g & 0x8000 and (0x10000 - g) > self.clamp_gain:
                     stored[1:3] = list(((0x10000 - self.clamp_gain) & 0xFFFF).to_bytes(2, "big"))
             self.bands[data[0]] = stored
+            self._reply((0xAA, 0x0A), cmd, data)
+        elif pkt[:2] == b"\xaa\x0a" and cmd in (0x16, 0x17):
+            self.sets.append((cmd, bytes(data)))
+            if cmd == 0x16:
+                assert data[0] in self.banks
+                self.active, self.stale_slot = data[0], None
+            else:
+                self.banks[self.active]["pre"] = list(data)
             self._reply((0xAA, 0x0A), cmd, data)
         elif pkt[:2] == b"\xaa\x0a":
             assert cmd not in NEVER_SET
@@ -113,6 +139,7 @@ class Base(unittest.TestCase):
         patches = [
             mock.patch.object(devices, "enumerate_hidraw", return_value=[NODE]),
             mock.patch.object(cli, "HidrawLink", lambda path, rid: FakeLink(self.dev)),
+            mock.patch("daccmd.fiio.time.sleep"),
         ]
         for p in patches:
             p.start()
@@ -238,11 +265,11 @@ class CliTest(Base):
         self.assertIn("preamp not included", out)
 
     def test_peq_stock_and_off(self):
-        self.dev.regs[0x16] = [2]
+        self.dev.active = 2
         rc, out, _ = self.run_cli("peq", "melody")
         self.assertIn("preset rock (slot 2)", out)
         self.assertIn("heard level unverified on stock presets", out)
-        self.dev.regs[0x16] = [240]
+        self.dev.active = 240
         rc, out, _ = self.run_cli("peq", "melody")
         self.assertIn("EQ off", out)
         rc, _, err = self.run_cli("peq", "melody", "--graph")
@@ -298,9 +325,6 @@ class ImportTest(Base):
         p.start()
         self.addCleanup(p.stop)
         self.eq = self.write("eq.txt", AUTOEQ)
-        sleep = mock.patch("daccmd.fiio.time.sleep")
-        sleep.start()
-        self.addCleanup(sleep.stop)
 
     def write(self, name, text):
         import os
@@ -355,7 +379,7 @@ class ImportTest(Base):
         with open(backup) as f:
             text = f.read()
         self.assertIn('daccmd backup: SNOWSKY Melody, user2 "FF5"', text)
-        self.assertIn("Filter 2: ON PK Fc 1000 Hz Gain -3.0 dB Q 1.00", text)          # what was there before
+        self.assertIn("Preamp: -6.0 dB\nFilter 1: ON PK Fc 2000 Hz Gain 2.5 dB Q 1.00", text)   # USER2 before the import
         self.assertIn(f"undo: daccmd peq melody --import {backup} --slot user2", out)
 
     def test_auto_preamp_and_explicit(self):
@@ -390,6 +414,52 @@ class ImportTest(Base):
         rc, _, err = self.run_cli("peq", "melody", "-i", self.eq, "--slot", "user1")
         self.assertNotEqual(rc, 0)
         self.assertIn("read-back after SAVE differs", err)
+
+
+class FindSlotTest(Base):
+    def test_cold_plug_user_slot_found(self):
+        self.dev.active, self.dev.stale_slot = 161, 0      # USER2 plays, DAC answers 00 (jazz)
+        rc, out, _ = self.run_cli("peq", "melody")
+        self.assertIn("preset jazz (slot 0)", out)
+        self.assertIn("note: slot may be wrong", out)
+        self.assertEqual(self.dev.sets, [])                  # a plain read never selects
+        rc, out, err = self.run_cli("peq", "melody", "--find-slot", "--graph")
+        self.assertEqual(rc, 0, err)
+        self.assertIn('preset user2 "FF5" (slot 161)', out)
+        self.assertIn("slot: bank matches user2 (DAC had reported jazz)", out)
+        self.assertIn("PK   2000 Hz   +2.5 dB", out)
+        self.assertEqual(self.dev.sets, [(0x16, b"\xa0"), (0x16, b"\xa1")])   # stops at the match
+        self.assertEqual(self.dev.active, 161)                                  # sound as before
+        self.assertIn("trying user1", err)
+
+    def test_real_stock_preset_is_kept(self):
+        self.dev.active = 3
+        rc, out, err = self.run_cli("peq", "melody", "--find-slot")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("preset dance (slot 3)", out)
+        self.assertIn("no USER slot holds the playing bank, so dance is right", out)
+        self.assertEqual([d for _, d in self.dev.sets], [b"\xa0", b"\xa1", b"\xa2", b"\x03"])
+        self.assertEqual(self.dev.active, 3)
+
+    def test_reported_user_or_off_is_trusted(self):
+        for slot in (162, 240):
+            self.dev.active = slot
+            rc, out, _ = self.run_cli("peq", "melody", "--find-slot")
+            self.assertEqual(rc, 0)
+            self.assertNotIn("note:", out)
+        self.assertEqual(self.dev.sets, [])
+
+    def test_first_identical_bank_wins(self):
+        self.dev.banks[160] = json.loads(json.dumps(self.dev.banks[162]))
+        self.dev.banks[160]["bands"] = {int(k): v for k, v in self.dev.banks[160]["bands"].items()}
+        self.dev.active, self.dev.stale_slot = 162, 0
+        rc, out, _ = self.run_cli("peq", "melody", "--find-slot")
+        self.assertIn("bank matches user1", out)          # same sound either way
+
+    def test_find_slot_not_with_import(self):
+        rc, _, err = self.run_cli("peq", "melody", "-i", "x.txt", "--slot", "user1", "--find-slot")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.dev.sets, [])
 
 
 class ResponseTest(unittest.TestCase):

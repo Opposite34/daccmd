@@ -13,7 +13,8 @@ from pathlib import Path
 
 from . import __version__
 from .devices import Dac, discover, resolve
-from .fiio import CMD_NAME, FiioSession, ProtocolError, compile_bank, read_peq, regs_to_bank, write_bank
+from .fiio import (CMD_NAME, FiioSession, ProtocolError, compile_bank, find_active_slot, read_peq, regs_to_bank,
+                   write_bank)
 from .peq import ImportError_, ascii_plot, auto_preamp, parse_apo, peak, round_down, to_apo_text
 from .hidraw import HidrawLink
 
@@ -187,22 +188,28 @@ def cmd_peq(args) -> int:
     if not spec:
         raise SystemExit(f"daccmd: {dac.id} has no PEQ support yet")
     if args.import_file:
+        if args.find_slot:
+            raise SystemExit("daccmd: --find-slot is for reading; --import always names its --slot")
         return peq_import(args, dac)
     for flag in ("slot", "name", "preamp"):
         if getattr(args, flag) is not None:
             raise SystemExit(f"daccmd: --{flag} only goes with --import")
+    quiet = args.export == "-"          # stdout carries the export only, so it can be piped
+    out = sys.stderr if quiet else sys.stdout
     link, s = open_session(dac)
     with link:
-        p = read_peq(s, spec)
+        how = None
+        if args.find_slot:
+            slot, how = find_active_slot(s, spec, say=lambda m: print(f"  {m}...", file=sys.stderr))
+            p = read_peq(s, spec, slot)
+        else:
+            p = read_peq(s, spec)
     bank = p.pop("bank")
     label = p["slot_name"] + (f" \"{p['slot_label']}\"" if p["slot_label"] else "")
 
     if args.json:
         print(json.dumps(p | {"heard": dataclasses.asdict(bank)}, indent=2))
         return 0
-    quiet = args.export == "-"          # stdout carries the export only, so it can be piped
-    out = sys.stderr if quiet else sys.stdout
-
     if p["eq_off"]:
         print(f"{dac.id}  EQ off ({label}, slot {p['slot']}): nothing is applied", file=out)
         if args.export or args.graph:
@@ -212,6 +219,11 @@ def cmd_peq(args) -> int:
     pre = (f"preamp {p['preamp_db']:+.1f} dB (register {p['preamp_register_db']:+.1f})" if p["preamp_db"] is not None
            else f"preamp register {p['preamp_register_db']:+.1f} dB (heard level unverified on stock presets)")
     print(f"{dac.id}  preset {label} (slot {p['slot']})  {pre}", file=out)
+    if how:
+        print(f"  slot: {how}", file=out)
+    elif p["slot_uncertain"]:
+        why = "the DAC's answer changed during the read" if p["slot_drifted"] else "after a replug the DAC can report this while a USER slot plays"
+        print(f"  note: slot may be wrong ({why}); --find-slot checks (switches through USER slots, audible)", file=out)
     if p["names"]:
         print("  names: " + "  ".join(f"{k}={v or '(empty)'}" for k, v in p["names"].items()), file=out)
     for b, raw in zip(bank.bands, p["bands"]):
@@ -381,6 +393,8 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--width", type=int, default=72, help="graph width in columns (default 72)")
             p.add_argument("-i", "--import", dest="import_file", metavar="FILE",
                            help="write a ParametricEQ.txt into a USER slot (with --slot), save and verify")
+            p.add_argument("--find-slot", action="store_true",
+                           help="when the DAC reports a stock slot, find the USER slot really playing (selects each USER slot briefly: audible)")
             p.add_argument("--slot", help="USER slot to import into (user1, user2, user3)")
             p.add_argument("--auto-preamp", action="store_true",
                            help="preamp = just enough attenuation for the peak boost, rounded down to the DAC's step")

@@ -42,6 +42,7 @@ daccmd peq <dac>                   # active EQ preset: names, preamp, bands
 daccmd peq <dac> --graph           # ...plus an ASCII frequency-response plot
 daccmd peq <dac> -o eq.txt         # save as Equalizer APO / AutoEQ ParametricEQ.txt ('-o -' = stdout)
 daccmd peq <dac> -i eq.txt --slot user1 [--auto-preamp] [--name NAME] [--dry-run]   # write one
+daccmd peq <dac> --find-slot       # find the slot really playing when the DAC reports a stale one
 ```
 
 `<dac>` can be any of:

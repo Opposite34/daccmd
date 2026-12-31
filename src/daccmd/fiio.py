@@ -260,9 +260,14 @@ def _s16(hi: int, lo: int) -> int:
     return v - 0x10000 if v & 0x8000 else v
 
 
-def read_peq(s: FiioSession, spec: PeqSpec) -> dict:
-    """The active preset as the device stores it, plus the bank as heard (Bank)."""
-    slot = s.get(CMD_SLOT)[0]
+def read_peq(s: FiioSession, spec: PeqSpec, slot: int | None = None) -> dict:
+    """The active preset as the device stores it, plus the bank as heard (Bank).
+
+    `slot`: the active slot when already known (from find_active_slot); otherwise the DAC is asked.
+    """
+    found = slot is not None
+    if slot is None:
+        slot = s.get(CMD_SLOT)[0]
     pre = _s16(*s.get(CMD_PREAMP)[:2]) / 10
     count = s.get(CMD_COUNT)[0]
     raw, bands = [], []
@@ -283,12 +288,19 @@ def read_peq(s: FiioSession, spec: PeqSpec) -> dict:
                     names[u] = d[1:1 + spec.name_length].split(b"\0", 1)[0].decode("ascii", "replace")
             except ProtocolError:
                 pass
+    # SnowSky: after a replug the slot query can answer a boot value (00 = the first stock preset) while a USER
+    # slot plays, and on older firmware the answer drifts after band reads. Neither can be told apart from a
+    # real stock preset without selecting USER slots, which find_active_slot does on request.
+    after = slot if found else s.get(CMD_SLOT)[0]
+    uncertain = not found and slot not in spec.user_slots and slot != spec.bypass_slot
     known = slot in spec.user_slots            # the preamp law is measured on USER slots only
     return {
         "slot": slot,
         "slot_name": spec.slots.get(slot, f"slot {slot}"),
         "slot_label": names.get(slot) or None,
         "eq_off": slot == spec.bypass_slot,
+        "slot_uncertain": uncertain,
+        "slot_drifted": after != slot,
         "preamp_register_db": pre,
         "preamp_db": round(pre - spec.preamp_offset_db, 1) if known else None,
         "bands": raw,
@@ -403,3 +415,37 @@ def write_bank(s: FiioSession, spec: PeqSpec, slot: int, pre_t: int, regs: list[
     if back_pre != pre_t or len(back) != len(regs) or not all(_same(a, b) for a, b in zip(regs, back)):
         raise ProtocolError("read-back after SAVE differs from what was written; check with daccmd peq")
     return back_pre, back
+
+
+def _same_bank(a: tuple[int, list[Regs]], b: tuple[int, list[Regs]]) -> bool:
+    return a[0] == b[0] and len(a[1]) == len(b[1]) and all(_same(x, y) for x, y in zip(a[1], b[1]))
+
+
+def find_active_slot(s: FiioSession, spec: PeqSpec, say: Callable[[str], None] = lambda m: None) -> tuple[int, str]:
+    """Which slot is really playing, when the DAC's own answer can't be trusted.
+
+    A reported USER slot is trusted. Otherwise the playing bank is read, then USER1..n are selected one by
+    one (each select confirmed straight after it) and read; the first identical bank is the slot and stays
+    selected, so the sound ends up as it was. With no match the reported slot is selected again.
+    Audible: the EQ switches while it scans. Returns (slot, how it was decided).
+    """
+    reported = s.get(CMD_SLOT)[0]
+    if reported in spec.user_slots or reported == spec.bypass_slot:     # the stale answers seen are 00 and 09
+        return reported, f"DAC reports {spec.slots.get(reported, reported)}, trusted"
+    say(f"DAC reports {spec.slots.get(reported, f'slot {reported}')}; reading the playing bank")
+    playing = read_registers(s)
+    for u in spec.user_slots:
+        name = spec.slots.get(u, str(u))
+        say(f"trying {name}")
+        if s.set(CMD_SLOT, bytes([u])) != bytes([u]):
+            raise ProtocolError(f"select {name} not echoed; the DAC is on an unknown slot, pick one with daccmd set")
+        time.sleep(spec.after_select)
+        if (now := s.get(CMD_SLOT)[0]) != u:
+            raise ProtocolError(f"DAC reports slot {now} after selecting {name}; pick a slot with daccmd set")
+        if _same_bank(read_registers(s), playing):
+            return u, f"bank matches {name} (DAC had reported {spec.slots.get(reported, reported)})"
+    say(f"no USER slot matches; selecting {spec.slots.get(reported, reported)} again")
+    if s.set(CMD_SLOT, bytes([reported])) != bytes([reported]):
+        raise ProtocolError(f"re-select of slot {reported} not echoed; pick a slot with daccmd set")
+    time.sleep(spec.after_select)
+    return reported, f"no USER slot holds the playing bank, so {spec.slots.get(reported, reported)} is right"
