@@ -1,0 +1,21 @@
+daccmd
+Copyright 2026 Opposite34
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes work derived from Contour (https://github.com/Chronosauros/contour),
+Copyright 2026 Chronosaur, licensed under the Apache License, Version 2.0.
+src/daccmd/fiio.py and src/daccmd/devices.py were rewritten in Python from Contour's
+  - family-fiio/DacSettings.kt
+  - family-fiio/DacWrite.kt
+  - family-fiio/FiioFrames.kt
+  - devices/snowsky-melody.json
+What came over: the FiiO/SnowSky HID setting commands, option labels and value encodings, the
+never-send list and the CRC-8/MAXIM frame checksum. The code itself is new, not copied.
+
+This product also draws on devicePEQ (https://github.com/jeromeof/devicePEQ),
+Copyright 2024 Jerome O'Flaherty, licensed under the 0BSD licence, for the FiiO PEQ command set
+and frame layout.
+
+FiiO, SnowSky and Melody are trademarks of their owners. daccmd is unofficial and is not affiliated
+with or endorsed by FiiO.
