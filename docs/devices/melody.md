@@ -1,0 +1,60 @@
+# FiiO SnowSky Melody
+
+| | |
+|---|---|
+| USB id | `2972:0126` (UAC 2.0 mode). UAC 1.0 mode reports `2972:0127`, which daccmd doesn't recognise yet. |
+| daccmd id | `melody` |
+| protocol | [FiiO HID](../protocols/fiio-hid.md), report 7 |
+| tested | firmware 1.3.0, on Linux |
+
+## Settings
+
+| attr | values | rw | cmd |
+|---|---|---|---|
+| volume | 0..60 or 0..120 (follows volume-steps); `+N` / `-N` relative | rw | 0x02 |
+| volume-steps | `60`, `120` | rw | 0x0C |
+| balance | `L12`..`center`..`R12` | rw | 0x07 |
+| filter | `min-fast`, `linear-fast`, `min-slow`, `linear-slow`, `nos` | rw | 0x03 |
+| gain | `high`, `low` | rw | 0x04 |
+| output (alias `class`) | `class-ab`, `class-h` | rw | 0x05 |
+| dre | `off`, `on` | rw | 0x32 |
+| eq (alias `preset`) | `jazz` `pop` `rock` `dance` `r&b` `classic` `hip-hop` `user1` `user2` `user3` `off` | rw | 0x16 |
+| mic | `off`, `on` | rw | 0x12 |
+| light | `off`, `on` | rw | 0x06 |
+| buttons | `a`, `b` | rw | 0x0D |
+| uac | `uac1`, `uac2` | ro | 0x20 |
+| brightness | 1..5 | ro | 0x0E |
+| screen-off | `15s` … `30min` | ro | 0x0F |
+| rotation | `off`, `on` | ro | 0x10 |
+| language | `chinese`, `english` | ro | 0x11 |
+
+Info: `firmware` (0x0B) and `sample-rate` (0x09).
+
+Two GET registers answer but have no known meaning yet: `0x01` (reads 120, possibly the volume limit) and `0x08`.
+`daccmd status melody --all` dumps them.
+
+## Notes
+
+- **Writable** means Contour wrote the setting, saw the echo, read it back and restored it on a real Melody.
+- **Read-only** means one of two things:
+  - no write was ever verified (the screen settings), or
+  - a write re-enumerates the DAC (`uac`).
+- **filter:** only `nos` (4) is confirmed on hardware. The order of 0–3 follows FiiO Control's list.
+- **language** and **screen-off:** labels come from FiiO's generic config and are unconfirmed on the Melody.
+- **volume-steps:** switching from 60 to 120 doubles the volume number at the same loudness, and switching back halves it.
+
+## PEQ
+
+Ten bands. Seven filter types are accepted: PK, LS, HS, BP, LP, HP, AP.
+
+| | |
+|---|---|
+| slots | stock 0–6, USER1–3 = 160–162 (writable), Close EQ = 240 |
+| band gain | -24..+12 dB (FiiO Control limits it to ±12) |
+| Q | 0.1..10. Shelf Q is stored ×√2. |
+| preamp | Whole dB only. The register holds what you hear on USER slots **+12 dB**: register 0 plays 12 dB below Close EQ. |
+| save | `0x19 slot` after writing bands |
+
+Notes:
+- The slot query (`0x16`) can return stale data after band or preamp traffic. It reads correctly straight after a select or a save.
+- `daccmd peq melody` reads the active preset. Writing PEQ isn't implemented yet.

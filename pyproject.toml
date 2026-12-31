@@ -1,7 +1,7 @@
 [project]
 name = "daccmd"
 version = "0.1.0"
-description = "Read and change settings on USB DACs (FiiO SnowSky Melody) from the command line"
+description = "Read and change USB DAC settings (volume, filter, gain, EQ preset) over HID from the command line"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
