@@ -29,6 +29,7 @@ END = 0xEE
 # Renaming (0x30) goes only through FiioSession.set_slot_name, which validates slot and name.
 NEVER_SET = {0x00, 0x19, 0x1A, 0x1B, 0x1C, 0x21, 0x30, 0x4F}
 CMD_NAME = 0x30
+CMD_SAVE = 0x19
 NAME_RE = re.compile(r"[A-Z0-9]+")
 
 
@@ -76,6 +77,20 @@ class FiioSession:
         if cmd in NEVER_SET:
             raise ProtocolError(f"refusing to send SET {cmd:#04x}: on the never-send list")
         return self._exchange(SET, cmd, data, timeout)
+
+    def save_bank(self, slot: int, allowed_slots: list[int], settle: float = 0.8) -> None:
+        """The one path that may send SAVE (0x19, on the never-send list for plain set()).
+
+        SnowSky answers SAVE with a short `00 EE` frame instead of an AA echo, so any reply (or none) is
+        accepted here; the caller proves the save by reading the slot back afterwards.
+        """
+        if slot not in allowed_slots:
+            raise ProtocolError(f"refusing to save into slot {slot}: not a USER slot")
+        self.link.drain()
+        self.link.send(frame(SET, CMD_SAVE, bytes([slot])))
+        self.link.recv(1.0)
+        time.sleep(settle)
+        self.link.drain()
 
     def set_slot_name(self, slot: int, name: str, allowed_slots: list[int], length: int) -> bytes:
         """The one path that may send CMD_NAME (0x30, on the never-send list for plain set()).
@@ -228,6 +243,16 @@ class PeqSpec:
     preamp_offset_db: float = 0.0          # register = heard preamp + offset (on USER slots)
     shelf_q_scale: float = 1.0             # register Q = heard Q * scale for LS / HS
     name_length: int = 0                   # 0 = the DAC stores no slot names
+    # write limits, all in heard units except q_register
+    bands: int = 10                        # the DAC always keeps this many; shorter EQs are padded with 0 dB peaks
+    freq_range: tuple[int, int] = (20, 20000)
+    gain_range: tuple[float, float] = (-12.0, 12.0)
+    q_register_range: tuple[float, float] = (0.1, 10.0)
+    preamp_range: tuple[float, float] = (-12.0, 0.0)
+    preamp_step: float = 0.1               # Melody keeps whole dB only
+    write_types: tuple[str, ...] = ("PK", "LS", "HS")
+    after_select: float = 0.3
+    after_save: float = 0.8
 
 
 def _s16(hi: int, lo: int) -> int:
@@ -270,3 +295,111 @@ def read_peq(s: FiioSession, spec: PeqSpec) -> dict:
         "names": {spec.slots.get(u, str(u)): n for u, n in names.items()},
         "bank": Bank(round(pre - spec.preamp_offset_db, 1) if known else None, bands),
     }
+
+
+# ---------------------------------------------------------------- PEQ write (one USER slot)
+
+@dataclass(frozen=True)
+class Regs:
+    idx: int
+    gain_t: int        # tenths of a dB, signed
+    freq: int
+    q_h: int           # hundredths
+    type: int
+
+
+def _pair(v: int) -> bytes:
+    v &= 0xFFFF
+    return bytes([v >> 8, v & 0xFF])
+
+
+def compile_bank(bank: Bank, spec: PeqSpec) -> tuple[int, list[Regs]]:
+    """Heard values -> (preamp register in tenths, padded band registers). Raises ValueError naming the problem."""
+    errs = []
+    if len(bank.bands) > spec.bands:
+        errs.append(f"{len(bank.bands)} filters; this DAC has {spec.bands} bands")
+    pre = bank.preamp_db if bank.preamp_db is not None else 0.0
+    lo, hi = spec.preamp_range
+    if not lo <= pre <= hi:
+        errs.append(f"preamp {pre:+.1f} dB outside {lo:+.0f}..{hi:+.0f} dB")
+    if abs(pre / spec.preamp_step - round(pre / spec.preamp_step)) > 1e-6:
+        errs.append(f"preamp {pre:+.2f} dB is not a multiple of {spec.preamp_step:g} dB")
+    regs = []
+    for i, b in enumerate(bank.bands[:spec.bands]):
+        n = i + 1
+        if b.type not in spec.write_types:
+            errs.append(f"filter {n}: type {b.type} not writable here ({', '.join(spec.write_types)})")
+            continue
+        if not spec.freq_range[0] <= b.freq_hz <= spec.freq_range[1]:
+            errs.append(f"filter {n}: {b.freq_hz} Hz outside {spec.freq_range[0]}..{spec.freq_range[1]} Hz")
+        if not spec.gain_range[0] <= b.gain_db <= spec.gain_range[1]:
+            errs.append(f"filter {n}: {b.gain_db:+.1f} dB outside {spec.gain_range[0]:+.0f}..{spec.gain_range[1]:+.0f} dB")
+        q_reg = b.q * spec.shelf_q_scale if b.type in ("LS", "HS") else b.q
+        if not spec.q_register_range[0] <= round(q_reg, 2) <= spec.q_register_range[1]:
+            qmax = spec.q_register_range[1] / (spec.shelf_q_scale if b.type in ("LS", "HS") else 1)
+            errs.append(f"filter {n}: Q {b.q:g} outside {spec.q_register_range[0]:g}..{qmax:.2f}")
+        regs.append(Regs(i, round(b.gain_db * 10), b.freq_hz, round(q_reg * 100), FILTER_TYPES.index(b.type)))
+    if errs:
+        raise ValueError("; ".join(errs))
+    for i in range(len(regs), spec.bands):              # neutral tail, as FiiO's web tool pads
+        regs.append(Regs(i, 0, 100, 100, 0))
+    return round((pre + spec.preamp_offset_db) * 10), regs
+
+
+def read_registers(s: FiioSession) -> tuple[int, list[Regs]]:
+    pre = s.get(CMD_PREAMP)
+    count = s.get(CMD_COUNT)[0]
+    regs = []
+    for i in range(count):
+        d = s.get(CMD_BAND, bytes([i]))
+        regs.append(Regs(d[0], _s16(d[1], d[2]), (d[3] << 8) | d[4], (d[5] << 8) | d[6], d[7]))
+    return _s16(pre[0], pre[1]), regs
+
+
+def regs_to_bank(pre_t: int, regs: list[Regs], spec: PeqSpec) -> Bank:
+    bands = []
+    for r in regs:
+        t = FILTER_TYPES[r.type] if r.type < len(FILTER_TYPES) else "PK"
+        q = r.q_h / 100 / (spec.shelf_q_scale if t in ("LS", "HS") else 1)
+        bands.append(Band(t, r.freq, r.gain_t / 10, round(q, 2)))
+    return Bank(round(pre_t / 10 - spec.preamp_offset_db, 1), bands)
+
+
+def _same(a: Regs, b: Regs) -> bool:
+    # the DAC reads Q back a hair off (Melody 300 -> 301): allow 1 + q/250 hundredths, as contour does
+    return (a.idx, a.gain_t, a.freq, a.type) == (b.idx, b.gain_t, b.freq, b.type) and abs(a.q_h - b.q_h) <= 1 + a.q_h / 250
+
+
+def write_bank(s: FiioSession, spec: PeqSpec, slot: int, pre_t: int, regs: list[Regs],
+               on_backup: Callable[[int, list[Regs]], None], say: Callable[[str], None] = lambda m: None) -> tuple[int, list[Regs]]:
+    """Select `slot`, back it up, write preamp + count + every band, SAVE, then read it all back and compare."""
+    if slot not in spec.user_slots:
+        raise ProtocolError(f"refusing to write slot {slot}: not a USER slot")
+    if len(regs) != spec.bands:
+        raise ProtocolError("internal: band list not padded")
+    say(f"selecting slot {slot}")
+    if s.set(CMD_SLOT, bytes([slot])) != bytes([slot]):
+        raise ProtocolError("slot select not echoed")
+    time.sleep(spec.after_select)
+    if (now := s.get(CMD_SLOT)[0]) != slot:      # the slot query is right straight after a select
+        raise ProtocolError(f"DAC reports slot {now} after selecting {slot}; nothing written")
+    say("backing up the slot")
+    on_backup(*read_registers(s))
+    say("writing preamp, band count and bands")
+    for cmd, data in [(CMD_PREAMP, _pair(pre_t)), (CMD_COUNT, bytes([spec.bands]))]:
+        if s.set(cmd, data) != data:
+            raise ProtocolError(f"write {cmd:#04x} not echoed as sent; slot {slot} is half written, re-import the backup")
+    time.sleep(0.1)
+    for r in regs:
+        data = bytes([r.idx]) + _pair(r.gain_t) + _pair(r.freq) + _pair(r.q_h) + bytes([r.type])
+        if s.set(CMD_BAND, data) != data:
+            raise ProtocolError(f"band {r.idx + 1} not echoed as sent; slot {slot} is half written, re-import the backup")
+    time.sleep(0.1)
+    say("saving")
+    s.save_bank(slot, spec.user_slots, spec.after_save)
+    if (now := s.get(CMD_SLOT)[0]) != slot:      # ...and straight after a SAVE
+        raise ProtocolError(f"DAC reports slot {now} after SAVE into {slot}; check with daccmd peq")
+    back_pre, back = read_registers(s)
+    if back_pre != pre_t or len(back) != len(regs) or not all(_same(a, b) for a, b in zip(regs, back)):
+        raise ProtocolError("read-back after SAVE differs from what was written; check with daccmd peq")
+    return back_pre, back

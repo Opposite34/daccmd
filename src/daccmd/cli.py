@@ -6,13 +6,15 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
 from .devices import Dac, discover, resolve
-from .fiio import FiioSession, ProtocolError, read_peq
-from .peq import ascii_plot, to_apo_text
+from .fiio import CMD_NAME, FiioSession, ProtocolError, compile_bank, read_peq, regs_to_bank, write_bank
+from .peq import ImportError_, ascii_plot, auto_preamp, parse_apo, peak, round_down, to_apo_text
 from .hidraw import HidrawLink
 
 
@@ -184,6 +186,11 @@ def cmd_peq(args) -> int:
     spec = dac.model.peq
     if not spec:
         raise SystemExit(f"daccmd: {dac.id} has no PEQ support yet")
+    if args.import_file:
+        return peq_import(args, dac)
+    for flag in ("slot", "name", "preamp"):
+        if getattr(args, flag) is not None:
+            raise SystemExit(f"daccmd: --{flag} only goes with --import")
     link, s = open_session(dac)
     with link:
         p = read_peq(s, spec)
@@ -212,6 +219,7 @@ def cmd_peq(args) -> int:
         print(f"  {raw['band']:>2}  {b.type:<2}  {b.freq_hz:>5} Hz  {b.gain_db:+5.1f} dB  Q {b.q:.2f}{off}", file=out)
     if any(b.type in ("LS", "HS") for b in bank.bands) and spec.shelf_q_scale != 1:
         print(f"  (shelf Q shown as heard: register / {spec.shelf_q_scale:.3g})", file=out)
+    print("  " + _peak_line(bank, spec), file=out)
 
     if args.graph:
         print(file=out)
@@ -221,7 +229,10 @@ def cmd_peq(args) -> int:
     if args.export:
         export_bank = bank
         title = f"daccmd export: {dac.model.name}, preset {label}"
-        if bank.preamp_db is None:
+        if args.auto_preamp:
+            export_bank = dataclasses.replace(bank, preamp_db=auto_preamp(bank, spec.preamp_step, spec.preamp_range[0]))
+            title += " (auto preamp)"
+        elif bank.preamp_db is None:
             export_bank = dataclasses.replace(bank, preamp_db=round(p["preamp_register_db"] - spec.preamp_offset_db, 1))
             title += " (stock preset: preamp level unverified)"
         text = to_apo_text(export_bank, title)
@@ -230,6 +241,116 @@ def cmd_peq(args) -> int:
         else:
             Path(args.export).write_text(text)
             print(f"wrote {args.export}")
+    return 0
+
+
+def _peak_line(bank, spec) -> str:
+    pk, at = peak(bank)
+    if pk <= 0:
+        return f"peak {pk:+.1f} dB: no boost, preamp 0 dB is enough"
+    return f"peak {pk:+.1f} dB at {at:.0f} Hz -> auto preamp {auto_preamp(bank, spec.preamp_step, spec.preamp_range[0]):+g} dB"
+
+
+def _state_dir() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "daccmd"
+
+
+def _parse_slot(dac: Dac, text: str) -> int:
+    spec = dac.model.peq
+    eq = dac.model.setting("eq")
+    try:
+        slot = eq.parse(text, None, {})
+    except ValueError:
+        slot = None
+    if slot not in spec.user_slots:
+        names = ", ".join(spec.slots[u] for u in spec.user_slots)
+        raise SystemExit(f"daccmd: --slot must be a USER slot ({names}), not '{text}'")
+    return slot
+
+
+def peq_import(args, dac: Dac) -> int:
+    spec = dac.model.peq
+    if args.export:
+        raise SystemExit("daccmd: --import and --export don't go together")
+    if args.slot is None:
+        raise SystemExit("daccmd: --import needs --slot (" + ", ".join(spec.slots[u] for u in spec.user_slots) + ")")
+    slot = _parse_slot(dac, args.slot)
+    try:
+        bank, warnings = parse_apo(Path(args.import_file).read_text())
+    except OSError as e:
+        raise SystemExit(f"daccmd: {e}") from None
+    except ImportError_ as e:
+        raise SystemExit(f"daccmd: {args.import_file}: {e}") from None
+    name = None
+    if args.name is not None:
+        x = next(x for x in dac.model.settings if x.kind == "name" and x.slot == slot)
+        try:
+            name = x.parse(args.name, None, {})
+        except ValueError as e:
+            raise SystemExit(f"daccmd: {e}") from None
+
+    # preamp: explicit > auto > file > 0, always rounded down to the DAC's step (Melody: whole dB)
+    step, floor_db = spec.preamp_step, spec.preamp_range[0]
+    pk, at = peak(bank)
+    if args.preamp is not None:
+        pre, why = round_down(args.preamp, step), "from --preamp"
+    elif args.auto_preamp:
+        pre, why = auto_preamp(bank, step, floor_db), f"auto: peak {pk:+.1f} dB at {at:.0f} Hz"
+    elif bank.preamp_db is not None:
+        pre, why = round_down(bank.preamp_db, step), "from the file"
+    else:
+        pre, why = 0.0, "file has none"
+    if args.preamp is not None and pre != args.preamp or bank.preamp_db is not None and why == "from the file" and pre != bank.preamp_db:
+        why += f", rounded down to the DAC's {step:g} dB step"
+    pre = max(pre, floor_db) if args.auto_preamp else pre
+    bank = dataclasses.replace(bank, preamp_db=pre)
+    try:
+        pre_t, regs = compile_bank(bank, spec)
+    except ValueError as e:
+        raise SystemExit(f"daccmd: {args.import_file} can't go on {dac.id}: {e}") from None
+
+    target = spec.slots[slot]
+    print(f"{dac.id}  import {args.import_file} -> {target} (slot {slot})" + (f", name {name}" if name else ""))
+    for w in warnings:
+        print(f"  warning: {w}")
+    print(f"  preamp {pre:+g} dB ({why})")
+    if pk + pre > 0.05:
+        print(f"  warning: peak {pk:+.1f} dB + preamp {pre:+g} dB can clip by {pk + pre:.1f} dB; --auto-preamp avoids that")
+    for i, b in enumerate(bank.bands, 1):
+        print(f"  {i:>2}  {b.type:<2}  {b.freq_hz:>5} Hz  {b.gain_db:+5.1f} dB  Q {b.q:.2f}")
+    if len(bank.bands) < spec.bands:
+        print(f"  {len(bank.bands) + 1:>2}..{spec.bands}  0 dB peaks (padding)")
+    if args.graph:
+        print()
+        print(ascii_plot(bank, width=args.width))
+        print(f"{'':>11}bands only, preamp not included; RBJ biquads at 48 kHz")
+    if args.dry_run:
+        print("dry run: nothing written")
+        return 0
+
+    link, s = open_session(dac)
+    with link:
+        old_name = ""
+        if spec.name_length:
+            d = s.get(CMD_NAME, bytes([slot]))
+            old_name = d[1:1 + spec.name_length].split(b"\0", 1)[0].decode("ascii", "replace") if d and d[0] == slot else ""
+        backup_path = _state_dir() / "backups" / f"{dac.id}-{target}-{time.strftime('%Y%m%d-%H%M%S')}.txt"
+
+        def keep_backup(b_pre, b_regs):
+            backup_path.parent.mkdir(parents=True, exist_ok=True)
+            title = f"daccmd backup: {dac.model.name}, {target}" + (f' "{old_name}"' if old_name else "") + f", {time.strftime('%Y-%m-%d %H:%M:%S')}"
+            backup_path.write_text(to_apo_text(regs_to_bank(b_pre, b_regs, spec), title))
+            print(f"  backup of {target}: {backup_path}")
+
+        write_bank(s, spec, slot, pre_t, regs, keep_backup, say=lambda m: print(f"  {m}..."))
+        print(f"{dac.id} {target}: written, saved and read back")
+        if name and name != old_name:
+            spec_slots = spec.user_slots
+            echo = s.set_slot_name(slot, name, spec_slots, spec.name_length)
+            if echo[1:1 + len(name)] != name.encode():
+                raise SystemExit(f"daccmd: rename echoed {echo.hex(' ')}; check with daccmd peq")
+            print(f"{dac.id} {target}: renamed {old_name or '(empty)'} -> {name}")
+    print(f"  undo: daccmd peq {dac.id} --import {backup_path} --slot {target}")
     return 0
 
 
@@ -249,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, need, argnames, fn, hlp in [
         ("get", 1, ["<attr>"], cmd_get, "print one value"),
         ("set", 2, ["<attr>", "<value>"], cmd_set, "change one setting (dac-id optional with one DAC)"),
-        ("peq", 0, [], cmd_peq, "show the active EQ preset; --graph, --export FILE"),
+        ("peq", 0, [], cmd_peq, "show/export/import EQ: --graph, --export FILE, --import FILE --slot userN"),
     ]:
         p = sub.add_parser(name, help=hlp, usage=f"daccmd {name} [<dac-id>] {' '.join(argnames)}")
         p.add_argument("rest", nargs="*")
@@ -258,6 +379,14 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("-g", "--graph", action="store_true", help="draw the frequency response as ASCII")
             p.add_argument("-o", "--export", metavar="FILE", help="save as Equalizer APO / AutoEQ ParametricEQ.txt ('-' = stdout)")
             p.add_argument("--width", type=int, default=72, help="graph width in columns (default 72)")
+            p.add_argument("-i", "--import", dest="import_file", metavar="FILE",
+                           help="write a ParametricEQ.txt into a USER slot (with --slot), save and verify")
+            p.add_argument("--slot", help="USER slot to import into (user1, user2, user3)")
+            p.add_argument("--auto-preamp", action="store_true",
+                           help="preamp = just enough attenuation for the peak boost, rounded down to the DAC's step")
+            p.add_argument("--preamp", type=float, metavar="DB", help="import with this preamp (rounded down to the DAC's step)")
+            p.add_argument("--name", help="also rename the slot (A-Z 0-9)")
+            p.add_argument("-n", "--dry-run", action="store_true", help="show what --import would write, write nothing")
         p.set_defaults(fn=fn, need=need, argnames=argnames)
 
     args = ap.parse_args(argv)

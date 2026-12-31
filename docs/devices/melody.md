@@ -62,7 +62,30 @@ Notes:
   - `--graph` draws the response.
   - `-o FILE` exports it as ParametricEQ.txt with the preamp offset and shelf Q undone.
   - On a stock preset the heard preamp level is unverified. The export then applies the USER-slot law and says so in its header line.
-- Writing PEQ bands isn't implemented yet.
+- `daccmd peq melody -i FILE --slot user1|user2|user3` writes a ParametricEQ.txt (see below).
+
+### Import (write)
+
+| limit | value |
+|---|---|
+| filters | up to 10. Fewer are padded with `PK 100 Hz 0 dB Q 1.00`, the padding FiiO's web tool uses. |
+| types | PK, LSC/LS, HSC/HS: the types FiiO Control offers. Contour also wrote LP/HP/BP/AP, but daccmd keeps them off. |
+| frequency | 20..20000 Hz, whole Hz |
+| gain | -24..+12 dB, 0.1 dB steps |
+| Q | 0.1..10 for peaks, 0.1..7.07 for shelves (the register holds Q×√2, up to 10) |
+| preamp | -24..0 dB, **whole dB**. The register holds preamp + 12. Values are rounded down. |
+
+The sequence is Contour's write plan for SnowSky units:
+1. Select the slot (`0x16`, echo) and wait 300 ms. Confirm the slot (`0x16` is only reliable right after a select).
+2. Back up the preamp, count and bands to a file.
+3. Write the preamp (`0x17`) and the count `10` (`0x18`), then wait 100 ms.
+4. Write the 10 bands (`0x15`), checking each echo, then wait 100 ms.
+5. SAVE (`0x19 slot`; the Melody answers `00 EE` rather than echoing) and wait 800 ms.
+6. Confirm the slot again, then read the preamp and every band back.
+   - Q may read back a hair off (300 → 301). A drift of up to 1 + Q/250 hundredths counts as equal.
+   - Any other difference is reported as an error.
+
+`0x19` stays on the never-send list. Only `FiioSession.save_bank` sends it, and only into a USER slot.
 
 ### Slot names
 

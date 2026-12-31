@@ -27,6 +27,9 @@ class FakeMelody:
         self.bands[9] = [9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0]   # unused band
         self.names = {0xA0: b"FD15", 0xA1: b"FF5", 0xA2: b""}
         self.sets: list[tuple[int, bytes]] = []
+        self.saved: dict = {}
+        self.q_drift = True
+        self.clamp_gain = None        # tenths: simulate a DAC that refuses deeper cuts
         self.out: list[bytes] = []
         self.seq = 0
 
@@ -56,6 +59,22 @@ class FakeMelody:
             self.sets.append((cmd, bytes(data)))
             self.names[data[0]] = bytes(data[1:]).rstrip(b"\0").upper()
             self._reply((0xAA, 0x0A), cmd, [data[0]] + list(self.names[data[0]].ljust(8, b"\0")))
+        elif pkt[:2] == b"\xaa\x0a" and cmd == 0x19:          # SAVE: SnowSky answers 00 EE, no echo
+            assert data[0] in (160, 161, 162)
+            self.sets.append((cmd, bytes(data)))
+            self.saved[data[0]] = (list(self.regs[0x17]), {k: list(v) for k, v in self.bands.items()})
+            self.out.append(b"\x00\xee" + bytes(61))
+        elif pkt[:2] == b"\xaa\x0a" and cmd == 0x15:
+            self.sets.append((cmd, bytes(data)))
+            stored = list(data)
+            if self.q_drift and stored[6] == 0x2c:              # 300 -> 301, as the real Melody reads back
+                stored[6] += 1
+            if self.clamp_gain is not None:
+                g = (stored[1] << 8 | stored[2])
+                if g & 0x8000 and (0x10000 - g) > self.clamp_gain:
+                    stored[1:3] = list(((0x10000 - self.clamp_gain) & 0xFFFF).to_bytes(2, "big"))
+            self.bands[data[0]] = stored
+            self._reply((0xAA, 0x0A), cmd, data)
         elif pkt[:2] == b"\xaa\x0a":
             assert cmd not in NEVER_SET
             self.sets.append((cmd, bytes(data)))
@@ -88,7 +107,7 @@ class FakeLink:
         return self.dev.out.pop(0) if self.dev.out else None
 
 
-class CliTest(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         self.dev = FakeMelody()
         patches = [
@@ -108,6 +127,7 @@ class CliTest(unittest.TestCase):
                 rc = e.code if isinstance(e.code, int) else (print(e.code, file=err) or 2)
         return rc, out.getvalue(), err.getvalue()
 
+class CliTest(Base):
     def test_frame_matches_capture(self):
         # contour bench log, setting-volume: TX aa 0a 00 00 02 01 3b 29 ee
         self.assertEqual(frame((0xAA, 0x0A), 0x02, b"\x3b").hex(" "), "aa 0a 00 00 02 01 3b 29 ee")
@@ -187,7 +207,8 @@ class CliTest(unittest.TestCase):
         self.assertIn("LS    100 Hz   +4.0 dB  Q 0.70", out)       # shelf Q register 0.99 / sqrt2
         self.assertIn("PK   1000 Hz   -3.0 dB  Q 1.00", out)
         self.assertIn("(off)", out)
-        self.assertEqual(out.count(" Hz"), 10)
+        self.assertEqual(sum(1 for l in out.splitlines() if l.strip()[:2].strip().isdigit()), 10)
+        self.assertIn("peak +4.0 dB", out)
 
     def test_peq_export(self):
         import tempfile, os
@@ -255,6 +276,120 @@ class CliTest(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             s.set_slot_name(0x00, "ABC", [160, 161, 162], 8)          # not a USER slot
         self.assertEqual(self.dev.sets, [])
+
+
+AUTOEQ = """# AutoEQ-style file
+Preamp: -6.2 dB
+Filter 1: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.71
+Filter 2: ON PK Fc 160 Hz Gain -2.4 dB Q 0.53
+Filter 3: OFF PK Fc 999 Hz Gain 9.0 dB Q 1.00
+Filter 4: ON PK Fc 3000 Hz Gain 3.1 dB Q 3.00
+Filter 5: ON HSC Fc 10000 Hz Gain -4.0 dB Q 0.71
+"""
+
+
+class ImportTest(Base):
+    def setUp(self):
+        super().setUp()
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.dict("os.environ", {"XDG_STATE_HOME": self.tmp.name})
+        p.start()
+        self.addCleanup(p.stop)
+        self.eq = self.write("eq.txt", AUTOEQ)
+        sleep = mock.patch("daccmd.fiio.time.sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def write(self, name, text):
+        import os
+        path = os.path.join(self.tmp.name, name)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def test_parse(self):
+        from daccmd.peq import parse_apo
+        bank, warn = parse_apo(AUTOEQ)
+        self.assertEqual(bank.preamp_db, -6.2)
+        self.assertEqual([b.type for b in bank.bands], ["LS", "PK", "PK", "HS"])   # OFF dropped
+        self.assertEqual((bank.bands[0].freq_hz, bank.bands[0].gain_db, bank.bands[0].q), (105, 5.5, 0.71))
+        with self.assertRaises(ValueError):
+            parse_apo("Filter 1: ON NO Fc 100 Hz Q 1")
+        with self.assertRaises(ValueError):
+            parse_apo("Preamp: -3 dB\n")
+
+    def test_round_down(self):
+        from daccmd.peq import Band, Bank, auto_preamp, round_down
+        self.assertEqual(round_down(-6.2, 1.0), -7.0)
+        self.assertEqual(round_down(-6.0, 1.0), -6.0)
+        self.assertEqual(round_down(-3.2, 0.1), -3.2)
+        self.assertEqual(round_down(-3.25, 0.1), -3.3)
+        self.assertEqual(auto_preamp(Bank(0, [Band("PK", 1000, 3.2, 1.0)]), 1.0, -24), -4.0)
+        self.assertEqual(auto_preamp(Bank(0, [Band("PK", 1000, 3.2, 1.0)]), 0.1, -24), -3.2)
+        self.assertEqual(auto_preamp(Bank(0, [Band("PK", 1000, -3.0, 1.0)]), 1.0, -24), 0.0)
+        self.assertEqual(auto_preamp(Bank(0, [Band("PK", 1000, 12.0, 0.3)] * 4), 1.0, -24), -24.0)
+
+    def test_dry_run_writes_nothing(self):
+        rc, out, _ = self.run_cli("peq", "melody", "--import", self.eq, "--slot", "user2", "--dry-run", "--graph")
+        self.assertEqual(rc, 0)
+        self.assertIn("preamp -7 dB (from the file, rounded down to the DAC's 1 dB step)", out)
+        self.assertIn("5..10  0 dB peaks (padding)", out)
+        self.assertIn("dry run: nothing written", out)
+        self.assertEqual(self.dev.sets, [])
+
+    def test_import_writes_saves_verifies(self):
+        rc, out, err = self.run_cli("peq", "melody", "--import", self.eq, "--slot", "user2")
+        self.assertEqual(rc, 0, err)
+        cmds = [c for c, _ in self.dev.sets]
+        self.assertEqual(cmds, [0x16, 0x17, 0x18] + [0x15] * 10 + [0x19])
+        self.assertEqual(self.dev.sets[0], (0x16, b"\xa1"))
+        self.assertEqual(self.dev.sets[1], (0x17, (50).to_bytes(2, "big")))          # -7 heard + 12 = +5.0 dB register
+        self.assertEqual(self.dev.sets[3], (0x15, bytes([0, 0, 55, 0, 105, 0, 100, 1])))  # LS Q 0.71 * sqrt2 = 1.00
+        self.assertEqual(self.dev.sets[4], (0x15, bytes([1, 0xFF, 0xE8, 0, 160, 0, 53, 0])))
+        self.assertEqual(self.dev.sets[-2], (0x15, bytes([9, 0, 0, 0, 100, 0, 100, 0])))   # padding
+        self.assertEqual(self.dev.sets[-1], (0x19, b"\xa1"))
+        self.assertIn("written, saved and read back", out)
+        backup = next(l.split(": ", 1)[1] for l in out.splitlines() if "backup of user2" in l)
+        with open(backup) as f:
+            text = f.read()
+        self.assertIn('daccmd backup: SNOWSKY Melody, user2 "FF5"', text)
+        self.assertIn("Filter 2: ON PK Fc 1000 Hz Gain -3.0 dB Q 1.00", text)          # what was there before
+        self.assertIn(f"undo: daccmd peq melody --import {backup} --slot user2", out)
+
+    def test_auto_preamp_and_explicit(self):
+        rc, out, _ = self.run_cli("peq", "melody", "-i", self.eq, "--slot", "user1", "--auto-preamp", "-n")
+        self.assertRegex(out, r"preamp -\d+ dB \(auto: peak \+\d+\.\d dB at \d+ Hz\)")
+        rc, out, _ = self.run_cli("peq", "melody", "-i", self.eq, "--slot", "user1", "--preamp", "-2.5", "-n")
+        self.assertIn("preamp -3 dB (from --preamp, rounded down", out)
+        self.assertIn("can clip", out)
+
+    def test_import_with_name(self):
+        rc, out, err = self.run_cli("peq", "melody", "-i", self.eq, "--slot", "user3", "--name", "ie600")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("renamed (empty) -> IE600", out)
+        self.assertEqual(self.dev.names[0xA2], b"IE600")
+
+    def test_refusals(self):
+        for argv in [("peq", "melody", "-i", self.eq),                              # no slot
+                     ("peq", "melody", "-i", self.eq, "--slot", "rock"),            # stock preset
+                     ("peq", "melody", "-i", self.eq, "--slot", "off"),
+                     ("peq", "melody", "-i", self.eq, "--slot", "user1", "--name", "BAD-NAME"),
+                     ("peq", "melody", "-i", self.eq, "--slot", "user1", "--preamp", "3"),
+                     ("peq", "melody", "-i", self.write("big.txt", "\n".join(f"Filter {i}: ON PK Fc {100 * i} Hz Gain 1 dB Q 1" for i in range(1, 12))), "--slot", "user1"),
+                     ("peq", "melody", "-i", self.write("deep.txt", "Filter 1: ON PK Fc 100 Hz Gain -30 dB Q 1"), "--slot", "user1"),
+                     ("peq", "melody", "-i", self.write("lp.txt", "Filter 1: ON LPQ Fc 100 Hz Q 0.7"), "--slot", "user1"),
+                     ("peq", "melody", "--slot", "user1")]:                         # --slot without --import
+            rc, _, err = self.run_cli(*argv)
+            self.assertNotEqual(rc, 0, argv)
+        self.assertEqual(self.dev.sets, [])
+
+    def test_readback_mismatch_is_an_error(self):
+        self.dev.clamp_gain = 20          # the DAC keeps at most -2.0 dB cuts
+        rc, _, err = self.run_cli("peq", "melody", "-i", self.eq, "--slot", "user1")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("read-back after SAVE differs", err)
 
 
 class ResponseTest(unittest.TestCase):

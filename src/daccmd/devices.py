@@ -76,7 +76,10 @@ MELODY = Model(
     attr_aliases={"vol": "volume", "class": "output", "amp": "output", "preset": "eq", "peq": "eq",
                   "steps": "volume-steps", "bal": "balance"},
     peq=PeqSpec(slots=MELODY_SLOTS, user_slots=[160, 161, 162], bypass_slot=240,
-                preamp_offset_db=12.0, shelf_q_scale=math.sqrt(2), name_length=8),
+                preamp_offset_db=12.0, shelf_q_scale=math.sqrt(2), name_length=8,
+                # contour: registers -12..+12 dB proven, so heard -24..0; whole dB only; band gain to -24 as FiiO's web tool;
+                # PK/LS/HS are the types FiiO Control offers (LP/HP/BP/AP were written by contour but stay off here)
+                gain_range=(-24.0, 12.0), preamp_range=(-24.0, 0.0), preamp_step=1.0),
     unidentified=[0x01, 0x08],
 )
 

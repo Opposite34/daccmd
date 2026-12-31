@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import cmath
 import math
+import re
 from dataclasses import dataclass
 
 # Our type names -> Equalizer APO / AutoEQ ParametricEQ.txt filter names.
@@ -123,3 +124,71 @@ def ascii_plot(bank: Bank, width: int = 72, height: int = 17, fs: float = 48000.
     lines.append(f"{'':>9} +{'-' * width}")
     lines.append(f"{'Hz':>9}  {''.join(axis)}")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- import (Equalizer APO / AutoEQ text)
+
+# File filter names -> our types. Shelves and pass filters must carry a Q.
+IMPORT_TYPES = {"PK": "PK", "PEQ": "PK", "LS": "LS", "LSC": "LS", "LSQ": "LS", "HS": "HS", "HSC": "HS", "HSQ": "HS",
+                "LP": "LP", "LPQ": "LP", "HP": "HP", "HPQ": "HP", "BP": "BP", "AP": "AP"}
+
+_FILTER_RE = re.compile(
+    r"^Filter\s*\d*\s*:\s*(?P<state>ON|OFF)\s+(?P<type>[A-Z]+)(?:\s+\d+\s*dB)?"
+    r"(?:\s+Fc\s+(?P<fc>[-\d.]+)\s*Hz)?(?:\s+Gain\s+(?P<gain>[-+\d.]+)\s*dB)?(?:\s+Q\s+(?P<q>[\d.]+))?\s*$", re.I)
+_PREAMP_RE = re.compile(r"^Preamp\s*:\s*(?P<db>[-+\d.]+)\s*dB\s*$", re.I)
+
+
+class ImportError_(ValueError):
+    pass
+
+
+def parse_apo(text: str) -> tuple[Bank, list[str]]:
+    """A ParametricEQ.txt as heard values. OFF filters are dropped. Returns the bank and warnings."""
+    preamp, bands, warnings = None, [], []
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if m := _PREAMP_RE.match(line):
+            preamp = (preamp or 0.0) + float(m["db"])     # APO sums repeated Preamp lines
+            continue
+        if m := _FILTER_RE.match(line):
+            if m["state"].upper() == "OFF":
+                continue
+            kind = IMPORT_TYPES.get(m["type"].upper())
+            if not kind:
+                raise ImportError_(f"line {n}: filter type {m['type']} is not supported (PK, LSC, HSC, LPQ, HPQ, BP, AP)")
+            if m["fc"] is None or m["q"] is None:
+                raise ImportError_(f"line {n}: needs Fc and Q ({raw.strip()})")
+            gain = float(m["gain"]) if m["gain"] is not None else 0.0
+            if kind in ("LP", "HP", "BP", "AP") and gain:
+                warnings.append(f"line {n}: gain ignored on {kind}")
+                gain = 0.0
+            bands.append(Band(kind, round(float(m["fc"])), round(gain, 1), round(float(m["q"]), 3)))
+            continue
+        if line.split(":", 1)[0].strip().lower() in ("device", "channel", "include", "stage", "eval", "copy", "convolution", "delay"):
+            warnings.append(f"line {n}: '{line.split(':', 1)[0].strip()}' ignored")
+            continue
+        raise ImportError_(f"line {n}: not understood: {raw.strip()}")
+    if not bands:
+        raise ImportError_("no active filters in the file")
+    return Bank(preamp, bands), warnings
+
+
+def peak(bank: Bank, fs: float = 48000.0) -> tuple[float, float]:
+    """(highest boost in dB, its frequency) of the summed bands, 20 Hz - 20 kHz."""
+    freqs = log_freqs(600) + [b.freq_hz for b in bank.bands if b.active and 20 <= b.freq_hz <= 20000]
+    ys = response_db(bank, freqs, fs)
+    i = max(range(len(ys)), key=ys.__getitem__)
+    return ys[i], freqs[i]
+
+
+def round_down(db: float, step: float) -> float:
+    """Round toward more attenuation to the device's preamp step; result has at most 2 decimals."""
+    return round(math.floor(round(db / step, 6)) * step, 2)     # inner round: -3.2/0.1 is -32.000000000004
+
+
+def auto_preamp(bank: Bank, step: float, floor_db: float, fs: float = 48000.0) -> float:
+    """The smallest attenuation that keeps the summed boost at or below 0 dB, in device steps."""
+    pk, _ = peak(bank, fs)
+    return max(floor_db, round_down(-pk, step)) if pk > 0 else 0.0

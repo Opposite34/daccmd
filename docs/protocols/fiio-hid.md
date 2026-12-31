@@ -36,7 +36,7 @@ Example (volume 59 on the Melody): `AA 0A 00 00 02 01 3B 29 EE` → echo `AA 0A 
 `0x00`, `0x19`–`0x1C` (save / reset), `0x21` (**factory reset**), `0x30` (name), `0x4F`.
 `FiioSession.set` refuses these whatever the model table says.
 - Renaming (`0x30`) goes only through `FiioSession.set_slot_name`. That path accepts a USER slot of the model and a name matching `[A-Z0-9]{1,n}`, and nothing else.
-- Saving PEQ through `0x19` will get its own guarded path when PEQ writes land.
+- SAVE (`0x19`) goes only through `FiioSession.save_bank`, into a USER slot of the model, as the last step of `write_bank`. `write_bank` selects and confirms the slot, backs it up, writes, saves and reads everything back.
 
 ## Common commands
 

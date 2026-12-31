@@ -41,6 +41,7 @@ daccmd set <dac> <attr> <value>    # change one setting
 daccmd peq <dac>                   # active EQ preset: names, preamp, bands
 daccmd peq <dac> --graph           # ...plus an ASCII frequency-response plot
 daccmd peq <dac> -o eq.txt         # save as Equalizer APO / AutoEQ ParametricEQ.txt ('-o -' = stdout)
+daccmd peq <dac> -i eq.txt --slot user1 [--auto-preamp] [--name NAME] [--dry-run]   # write one
 ```
 
 `<dac>` can be any of:
@@ -62,9 +63,36 @@ daccmd set melody eq user1
 daccmd set melody user1-name HD650   # rename a USER preset slot (stored in the DAC)
 ```
 
-PEQ bands are read-only for now. You can read them, plot them and export them, and rename the USER slots.
-The export is the `ParametricEQ.txt` format that Equalizer APO, AutoEQ, Peace, Wavelet and squig.link use.
-Values in it are as heard: device quirks such as preamp offsets and shelf Q scaling are already undone.
+### PEQ
+
+daccmd reads and writes EQ in the `ParametricEQ.txt` format that Equalizer APO, AutoEQ, Peace, Wavelet and
+squig.link use. Values in the file are as heard: daccmd converts device quirks such as preamp offsets and
+shelf Q scaling in both directions.
+
+```bash
+daccmd peq melody -i HD650.txt --slot user1 --dry-run --graph   # check it first
+daccmd peq melody -i HD650.txt --slot user1 --auto-preamp --name HD650
+```
+
+Import steps:
+1. Check the whole file against the DAC's limits: band count, frequency, gain, Q, filter types and preamp range.
+2. Select the USER slot.
+3. Back up what the slot held to `~/.local/state/daccmd/backups/`.
+4. Write all bands (an EQ with fewer bands is padded with 0 dB peaks).
+5. Save.
+6. Read everything back.
+
+It prints the command that re-imports the backup.
+
+**Preamp:**
+- Default: the file's `Preamp:` line.
+- `--auto-preamp`: computes the attenuation the summed boost needs.
+- `--preamp DB`: sets it yourself.
+- In every case the value is rounded *down* to the DAC's step (whole dB on the Melody), toward more headroom.
+- daccmd warns when the preamp it'll use leaves the peak above 0 dB.
+
+`daccmd peq` shows the peak and the auto preamp for the active preset, and `-o FILE --auto-preamp` exports with
+it applied.
 
 ### Safety
 
