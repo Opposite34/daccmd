@@ -6,6 +6,8 @@ Read and change USB DAC settings from the command line on Linux. Volume, DAC fil
 balance, EQ preset and other device settings go over the DAC's own vendor HID interface
 (`/dev/hidraw*`), the same channel the vendor's app uses. Pure-stdlib Python, no dependencies.
 
+![daccmd demo: status, set, peq --graph --find-slot, export and a dry-run import](docs/demo.gif)
+
 ## Supported DACs
 
 | DAC | id | protocol | docs |
