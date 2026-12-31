@@ -38,7 +38,9 @@ daccmd status                      # every connected DAC: settings, values, rw/r
 daccmd status <dac> --json         # machine-readable; --all also dumps registers of unknown meaning
 daccmd get <dac> <attr>            # print one value
 daccmd set <dac> <attr> <value>    # change one setting
-daccmd peq <dac>                   # show the active EQ preset and its bands (read-only for now)
+daccmd peq <dac>                   # active EQ preset: names, preamp, bands
+daccmd peq <dac> --graph           # ...plus an ASCII frequency-response plot
+daccmd peq <dac> -o eq.txt         # save as Equalizer APO / AutoEQ ParametricEQ.txt ('-o -' = stdout)
 ```
 
 `<dac>` can be any of:
@@ -57,7 +59,12 @@ daccmd set melody filter nos
 daccmd set melody class h        # attributes and values have short aliases
 daccmd set melody balance L2
 daccmd set melody eq user1
+daccmd set melody user1-name HD650   # rename a USER preset slot (stored in the DAC)
 ```
+
+PEQ bands are read-only for now. You can read them, plot them and export them, and rename the USER slots.
+The export is the `ParametricEQ.txt` format that Equalizer APO, AutoEQ, Peace, Wavelet and squig.link use.
+Values in it are as heard: device quirks such as preamp offsets and shelf Q scaling are already undone.
 
 ### Safety
 

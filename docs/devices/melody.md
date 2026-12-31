@@ -19,6 +19,7 @@
 | output (alias `class`) | `class-ab`, `class-h` | rw | 0x05 |
 | dre | `off`, `on` | rw | 0x32 |
 | eq (alias `preset`) | `jazz` `pop` `rock` `dance` `r&b` `classic` `hip-hop` `user1` `user2` `user3` `off` | rw | 0x16 |
+| user1-name, user2-name, user3-name | 1..8 characters, `A-Z` `0-9` (lower case is upper-cased) | rw | 0x30 |
 | mic | `off`, `on` | rw | 0x12 |
 | light | `off`, `on` | rw | 0x06 |
 | buttons | `a`, `b` | rw | 0x0D |
@@ -57,4 +58,18 @@ Ten bands. Seven filter types are accepted: PK, LS, HS, BP, LP, HP, AP.
 
 Notes:
 - The slot query (`0x16`) can return stale data after band or preamp traffic. It reads correctly straight after a select or a save.
-- `daccmd peq melody` reads the active preset. Writing PEQ isn't implemented yet.
+- `daccmd peq melody` reads the active preset and the three USER names.
+  - `--graph` draws the response.
+  - `-o FILE` exports it as ParametricEQ.txt with the preamp offset and shelf Q undone.
+  - On a stock preset the heard preamp level is unverified. The export then applies the USER-slot law and says so in its header line.
+- Writing PEQ bands isn't implemented yet.
+
+### Slot names
+
+- Read: `GET 0x30 <slot id>` (`a0`–`a2`). The reply has LEN 9: the slot id, then an 8-byte NUL-padded name.
+- Write: `SET 0x30 <slot id> <name>`.
+  - daccmd always sends the full 8-byte field, NUL padded. A shorter write can leave a stray byte in the field.
+  - The echo carries the stored field, upper-cased.
+- Characters: FiiO's app allows only English letters and numbers, up to 8.
+- No SAVE is sent: the name is stored as soon as it's written. If it doesn't survive an unplug, open an issue.
+- `0x30` stays on the never-send list for ordinary writes. Only the rename path, which checks the slot and the name, sends it.

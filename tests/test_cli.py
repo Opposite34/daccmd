@@ -22,7 +22,10 @@ class FakeMelody:
                      0x08: [0], 0x09: [2], 0x0B: [1, 3, 0], 0x0C: [0], 0x0D: [0], 0x0E: [5], 0x0F: [2],
                      0x10: [0], 0x11: [0], 0x12: [0], 0x16: [160], 0x17: [0x00, 0x50], 0x18: [10],
                      0x20: [1], 0x32: [0]}
-        self.bands = {i: [i, 0xFF, 0xE2, 0x03, 0xE8, 0x00, 0x64, 0] for i in range(10)}  # -3.0 dB, 1000 Hz, Q1
+        self.bands = {i: [i, 0xFF, 0xE2, 0x03, 0xE8, 0x00, 0x64, 0] for i in range(10)}  # PK -3.0 dB, 1000 Hz, Q1
+        self.bands[0] = [0, 0x00, 0x28, 0x00, 0x64, 0x00, 0x63, 1]   # LS +4.0 dB 100 Hz, Q register 0.99 (0.70 heard)
+        self.bands[9] = [9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0]   # unused band
+        self.names = {0xA0: b"FD15", 0xA1: b"FF5", 0xA2: b""}
         self.sets: list[tuple[int, bytes]] = []
         self.out: list[bytes] = []
         self.seq = 0
@@ -41,10 +44,18 @@ class FakeMelody:
         if pkt[:2] == b"\xbb\x0b":
             if cmd == 0x15:
                 self._reply((0xBB, 0x0B), cmd, self.bands[data[0]])
+            elif cmd == 0x30:                          # LEN 9: slot + 8-byte NUL padded field
+                n = self.names.get(data[0])
+                self._reply((0xBB, 0x0B), cmd, [data[0]] + list((n or b"").ljust(8, b"\0")) if n is not None else [0] * 9)
             elif cmd in self.regs:
                 self._reply((0xBB, 0x0B), cmd, self.regs[cmd])
             else:
                 self.out.append(b"\x00\xee" + bytes(61))
+        elif pkt[:2] == b"\xaa\x0a" and cmd == 0x30:
+            assert len(data) == 9 and data[0] in self.names, "rename must send the full 8-byte field"
+            self.sets.append((cmd, bytes(data)))
+            self.names[data[0]] = bytes(data[1:]).rstrip(b"\0").upper()
+            self._reply((0xAA, 0x0A), cmd, [data[0]] + list(self.names[data[0]].ljust(8, b"\0")))
         elif pkt[:2] == b"\xaa\x0a":
             assert cmd not in NEVER_SET
             self.sets.append((cmd, bytes(data)))
@@ -170,10 +181,96 @@ class CliTest(unittest.TestCase):
 
     def test_peq(self):
         rc, out, _ = self.run_cli("peq", "melody")
-        self.assertIn("preset user1 (160)", out)
-        self.assertIn("preamp register +8.0 dB", out)
+        self.assertIn('preset user1 "FD15" (slot 160)', out)
+        self.assertIn("preamp -4.0 dB (register +8.0)", out)       # Melody: register = heard + 12 dB
+        self.assertIn("names: user1=FD15  user2=FF5  user3=(empty)", out)
+        self.assertIn("LS    100 Hz   +4.0 dB  Q 0.70", out)       # shelf Q register 0.99 / sqrt2
         self.assertIn("PK   1000 Hz   -3.0 dB  Q 1.00", out)
+        self.assertIn("(off)", out)
         self.assertEqual(out.count(" Hz"), 10)
+
+    def test_peq_export(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "eq.txt")
+            rc, out, _ = self.run_cli("peq", "melody", "--export", path)
+            self.assertEqual(rc, 0)
+            with open(path) as f:
+                text = f.read()
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("# daccmd export: SNOWSKY Melody"))
+        self.assertEqual(lines[1], "Preamp: -4.0 dB")
+        self.assertEqual(lines[2], "Filter 1: ON LSC Fc 100 Hz Gain 4.0 dB Q 0.70")
+        self.assertEqual(lines[3], "Filter 2: ON PK Fc 1000 Hz Gain -3.0 dB Q 1.00")
+        self.assertEqual(lines[11], "Filter 10: OFF PK Fc 0 Hz Gain 0.0 dB Q 0.00")
+        rc, out, err = self.run_cli("peq", "melody", "-o", "-", "--graph")
+        self.assertTrue(out.startswith("# daccmd export"))       # stdout is the file only, pipeable
+        self.assertNotIn("*", out)
+        self.assertIn("preset user1", err)
+
+    def test_peq_graph(self):
+        rc, out, _ = self.run_cli("peq", "melody", "--graph", "--width", "60")
+        self.assertEqual(rc, 0)
+        self.assertIn("*", out)
+        self.assertIn("1k", out)
+        self.assertIn("20k", out)
+        self.assertIn("preamp not included", out)
+
+    def test_peq_stock_and_off(self):
+        self.dev.regs[0x16] = [2]
+        rc, out, _ = self.run_cli("peq", "melody")
+        self.assertIn("preset rock (slot 2)", out)
+        self.assertIn("heard level unverified on stock presets", out)
+        self.dev.regs[0x16] = [240]
+        rc, out, _ = self.run_cli("peq", "melody")
+        self.assertIn("EQ off", out)
+        rc, _, err = self.run_cli("peq", "melody", "--graph")
+        self.assertNotEqual(rc, 0)
+
+    def test_names_in_status(self):
+        rc, out, _ = self.run_cli("status")
+        self.assertRegex(out, r"eq\s+user1 \(FD15\)\s+rw")
+        self.assertRegex(out, r"user1-name\s+FD15\s+rw\s+A-Z 0-9, 1\.\.8 chars")
+        self.assertRegex(out, r"user3-name\s+\(empty\)")
+
+    def test_rename(self):
+        rc, out, _ = self.run_cli("set", "melody", "user2-name", "hd650")
+        self.assertEqual((rc, out.strip()), (0, "melody user2-name: FF5 -> HD650"))
+        self.assertEqual(self.dev.sets, [(0x30, b"\xa1HD650\0\0\0")])
+        rc, out, _ = self.run_cli("get", "melody", "user2-name")
+        self.assertEqual(out.strip(), "HD650")
+
+    def test_rename_refusals_send_nothing(self):
+        for bad in ["TOOLONGNAME", "AB-C", "a b", "", "ÉCLAIR"]:
+            rc, _, err = self.run_cli("set", "melody", "user1-name", bad)
+            self.assertNotEqual(rc, 0, bad)
+        self.run_cli("set", "melody", "user1-name", "fd15")          # unchanged
+        self.assertEqual(self.dev.sets, [])
+
+    def test_plain_set_never_sends_name_command(self):
+        from daccmd.fiio import FiioSession, ProtocolError
+        s = FiioSession(FakeLink(self.dev))
+        with self.assertRaises(ProtocolError):
+            s.set(0x30, b"\xa0ABC")
+        with self.assertRaises(ProtocolError):
+            s.set_slot_name(0x00, "ABC", [160, 161, 162], 8)          # not a USER slot
+        self.assertEqual(self.dev.sets, [])
+
+
+class ResponseTest(unittest.TestCase):
+    def test_rbj_shapes(self):
+        from daccmd.peq import Band, Bank, response_db
+        pk = Bank(0, [Band("PK", 1000, 6.0, 1.0)])
+        self.assertAlmostEqual(response_db(pk, [1000])[0], 6.0, places=2)
+        self.assertAlmostEqual(response_db(pk, [20])[0], 0.0, places=1)
+        ls = Bank(0, [Band("LS", 100, 4.0, 0.707)])
+        lo, hi = response_db(ls, [20, 20000])
+        self.assertAlmostEqual(lo, 4.0, delta=0.3)
+        self.assertAlmostEqual(hi, 0.0, delta=0.05)
+        hs = Bank(0, [Band("HS", 8000, -5.0, 0.707)])
+        self.assertAlmostEqual(response_db(hs, [20000])[0], -5.0, delta=0.6)
+        off = Bank(0, [Band("PK", 0, 0.0, 0.0)])
+        self.assertEqual(response_db(off, [1000]), [0.0])
 
 
 if __name__ == "__main__":

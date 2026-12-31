@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .fiio import Info, Setting, _fw, _rate
+import math
+
+from .fiio import Info, PeqSpec, Setting, _fw, _rate
 from .hidraw import HidNode, enumerate_hidraw
 
 
@@ -23,7 +25,7 @@ class Model:
     settings: list[Setting]
     infos: list[Info]
     attr_aliases: dict[str, str] = field(default_factory=dict)
-    eq_slots: dict[int, str] = field(default_factory=dict)
+    peq: PeqSpec | None = None
     unidentified: list[int] = field(default_factory=list)   # answer a GET, meaning unknown
 
     def setting(self, attr: str) -> Setting | None:
@@ -56,6 +58,8 @@ MELODY = Model(
         Setting("dre", "DRE", 0x32, "toggle", True, ["off", "on"]),
         Setting("eq", "EQ preset", 0x16, "choice", True, MELODY_SLOTS,
                 aliases={"rnb": 4, "r-b": 4, "hiphop": 6, "close": 240, "bypass": 240, "none": 240}),
+        *[Setting(f"user{i}-name", f"USER{i} name", 0x30, "name", True, hi=8, slot=159 + i,
+                  note="stored in the DAC; the DAC upper-cases") for i in (1, 2, 3)],
         Setting("mic", "In-line mic", 0x12, "toggle", True, ["off", "on"]),
         Setting("light", "Indicator light", 0x06, "toggle", True, ["off", "on"]),
         Setting("buttons", "Button mode", 0x0D, "choice", True, ["a", "b"]),
@@ -71,7 +75,8 @@ MELODY = Model(
     infos=[Info("firmware", "Firmware", 0x0B, _fw), Info("sample-rate", "Sample rate", 0x09, _rate)],
     attr_aliases={"vol": "volume", "class": "output", "amp": "output", "preset": "eq", "peq": "eq",
                   "steps": "volume-steps", "bal": "balance"},
-    eq_slots=MELODY_SLOTS,
+    peq=PeqSpec(slots=MELODY_SLOTS, user_slots=[160, 161, 162], bypass_slot=240,
+                preamp_offset_db=12.0, shelf_q_scale=math.sqrt(2), name_length=8),
     unidentified=[0x01, 0x08],
 )
 

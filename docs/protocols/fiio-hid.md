@@ -34,8 +34,9 @@ Example (volume 59 on the Melody): `AA 0A 00 00 02 01 3B 29 EE` → echo `AA 0A 
 ## Never sent as a SET
 
 `0x00`, `0x19`–`0x1C` (save / reset), `0x21` (**factory reset**), `0x30` (name), `0x4F`.
-`FiioSession.set` refuses these whatever the model table says. Saving PEQ through `0x19` will get its own
-guarded path when PEQ writes land.
+`FiioSession.set` refuses these whatever the model table says.
+- Renaming (`0x30`) goes only through `FiioSession.set_slot_name`. That path accepts a USER slot of the model and a name matching `[A-Z0-9]{1,n}`, and nothing else.
+- Saving PEQ through `0x19` will get its own guarded path when PEQ writes land.
 
 ## Common commands
 
@@ -66,12 +67,14 @@ Meanings differ per model. Check the device page before trusting one.
 | `0x17` preamp | → `hi lo` (signed, ×10 dB) | same |
 | `0x18` band count | → `n` | `n` |
 | `0x19` save | — | `slot` (persists the bank) |
+| `0x30` slot name | data `slot` → `slot name[n]` (NUL padded) | `slot name[n]`, A-Z 0-9 |
 
 Encoding details:
 - Gain is signed, ×10, big-endian. Frequency is in Hz, big-endian. Q is ×100, big-endian.
 - Type codes: 0 PK, 1 LS, 2 HS, 3 BP, 4 LP, 5 HP, 6 AP.
 - Some models store shelf Q multiplied by √2.
 - Some models apply a preamp register offset.
+- Slot names: SnowSky models address the name by slot id (160–162) with an 8-byte field. The KA15 uses index 0–2 and a 7-byte field. Some models (JA11, K13 R2R) don't answer `0x30` at all: never send it to them.
 
 The device pages list the per-model quirks.
 
